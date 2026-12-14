@@ -232,6 +232,7 @@ function boot({
 	running = [],
 	mode = 'modern',
 	nativeReadState = false,
+	noRemoteAccess = false,
 	folderSlot = false,
 	statusLate = false,
 } = {}) {
@@ -272,10 +273,10 @@ function boot({
 		sessions: { list: sessionsList },
 		workspaces: { list: workspacesList },
 		uiSession: legacySession,
-		remoteAccess: {
-			source: () => ({ getSnapshot: () => nativeReadState }),
-		},
 	};
+	if (!noRemoteAccess) {
+		services.remoteAccess = { source: () => ({ getSnapshot: () => nativeReadState }) };
+	}
 	if (mode === 'legacy') services['uiSession.sessionStatus'] = undefined;
 
 	const folderRows = new Map();
@@ -344,6 +345,7 @@ function boot({
 		workspacesList,
 		status,
 		marks,
+		completionUnread,
 		menus,
 		slotRegistrations,
 		folderRows,
@@ -604,11 +606,23 @@ check('hides its action when the sidebar has one', () => {
 	app.dispose();
 });
 
-// 13. Without one, the plugin offers the action and marks through the service.
+// 12b. Without the capability source, a status table that can mark still means 0.3.
+check('hides its action on a 0.3 build without the capability source', () => {
+	const app = boot({
+		rows: [makeSession('s1')],
+		noRemoteAccess: true,
+	});
+	const menu = app.menus.find((definition) => definition.id === 'session.unread');
+	assert.deepStrictEqual(menu.resolve({ sessionId: 's1' }), []);
+	app.dispose();
+});
+
+// 13. On 0.2, where the sidebar has no such action, the plugin offers it.
 check('offers its action when the sidebar has none', () => {
 	const app = boot({
 		rows: [makeSession('s1'), makeSession('s2')],
 		unread: ['s1'],
+		mode: 'legacy',
 	});
 	const menu = app.menus.find((definition) => definition.id === 'session.unread');
 	assert.strictEqual(menu.target, 'session');
@@ -618,12 +632,21 @@ check('offers its action when the sidebar has none', () => {
 	assert.strictEqual(unread[0].label, 'mark.unread');
 
 	unread[0].run();
-	assert.deepStrictEqual(app.marks, [{ sessionId: 's2', want: true }]);
+	assert.ok(app.completionUnread.has('s2'), 'reminder raised');
+	assert.strictEqual(app.published, 1, 'publishStatus asked for a repaint');
 
 	menu.resolve({ sessionId: 's1' })[0].run();
-	assert.deepStrictEqual(app.marks[1], { sessionId: 's1', want: false });
+	assert.ok(!app.completionUnread.has('s1'), 'reminder cleared');
 
 	assert.deepStrictEqual(menu.resolve({ sessionId: 'missing' }), []);
+	app.dispose();
+});
+
+// 13b. The plugin never registers a second copy of a 0.3 sidebar action.
+check('registers one menu provider only', () => {
+	const app = boot({ rows: [makeSession('s1')], nativeReadState: true });
+	const ours = app.menus.filter((definition) => definition.id === 'session.unread');
+	assert.strictEqual(ours.length, 1, 'one provider, and it resolves to nothing');
 	app.dispose();
 });
 

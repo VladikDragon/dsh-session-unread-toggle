@@ -172,12 +172,17 @@ window.__ModuleLoader__.load({
 				 */
 				const nativeReadState = (sessionId) => {
 					const remoteAccess = service('remoteAccess');
-					if (remoteAccess?.source === undefined) return false;
-					try {
-						return remoteAccess.source('session', sessionId, 'sessionStatus/mark')?.getSnapshot?.() === true;
-					} catch (_error) {
-						return false;
+					if (remoteAccess?.source !== undefined) {
+						try {
+							const source = remoteAccess.source('session', sessionId, 'sessionStatus/mark');
+							if (source?.getSnapshot !== undefined) return source.getSnapshot() === true;
+						} catch (_error) {
+							// An unknown endpoint falls through to the shape check below.
+						}
 					}
+					// A status table that can mark Sessions is a 0.3 build, and every 0.3
+					// sidebar registers the item that goes with it.
+					return typeof statusStore()?.mark === 'function';
 				};
 
 				/**
