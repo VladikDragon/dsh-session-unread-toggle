@@ -1,15 +1,16 @@
 /**
- * Headless harness for dsh-session-unread-toggle: mocks the Client services and the
- * little DOM the browser half touches, then drives the release's scenarios.
+ * Headless harness for dsh-session-unread-toggle: mocks the Client services the
+ * browser half reads, then drives the folder marks and the read-state action.
  *
- * Run: node test/client.test.cjs client.js
+ * DSH 0.3 serves the status table as its own `uiSession.sessionStatus` service
+ * and marks Sessions through `status.mark()`; 0.2 exposed the same shape as a
+ * property of `uiSession` and kept the reminders in an in-memory Set. Both are
+ * covered here.
  */
 const fs = require('node:fs');
 const assert = require('node:assert');
 
-const CLIENT = process.argv[2] ?? 'client.js';
-const STORAGE_KEY = 'dsh.sessionUnreadMarks.v1';
-const FOLDER_SLOT = 'sidebar.workspace.row.trailing';
+const CLIENT = process.argv[2];
 
 // ------------------------------------------------------------------ fake DOM
 
@@ -117,9 +118,13 @@ function installDom() {
 	const document = {
 		head,
 		body,
+		visibilityState: 'visible',
+		hasFocus: () => true,
 		createElement: (tag) => new FakeElement(tag),
 		querySelectorAll: (selector) => body.querySelectorAll(selector),
 		querySelector: (selector) => body.querySelector(selector),
+		addEventListener: () => {},
+		removeEventListener: () => {},
 	};
 	let frames = [];
 	global.document = document;
@@ -139,13 +144,13 @@ function installDom() {
 		head,
 		body,
 		flush() {
-			const queued = frames;
+			const pending = frames;
 			frames = [];
-			for (const callback of queued) callback();
+			for (const callback of pending) callback();
 		},
 		reset() {
-			body.childNodes = [];
-			head.childNodes = [];
+			head.childNodes.length = 0;
+			body.childNodes.length = 0;
 			frames = [];
 		},
 	};
@@ -153,16 +158,7 @@ function installDom() {
 
 const dom = installDom();
 
-/** Minimal localStorage with a shared backing store, so "another tab" is the same map. */
-function createStorage() {
-	const data = new Map();
-	return {
-		data,
-		getItem: (key) => (data.has(key) ? data.get(key) : null),
-		setItem: (key, value) => data.set(key, String(value)),
-		removeItem: (key) => data.delete(key),
-	};
-}
+// ---------------------------------------------------------------- services
 
 /** One store shaped like the Client's snapshot stores. */
 function createStore(initial) {
@@ -189,7 +185,6 @@ function makeSession(id, overrides = {}) {
 		blank: false,
 		origin: 'user',
 		retainedBy: { mainView: 0 },
-		projectionValues: { sessionListMetadata: { lastPromptAt: '2026-11-11T00:00:00Z' } },
 		...overrides,
 	};
 }
@@ -204,46 +199,84 @@ function listOfSessions(rows, phase = 'ready') {
 	return { phase, ids, byId };
 }
 
+/** The status table DSH 0.3 derives: one entry per Session, keyed by id. */
+function statusTable({ unread = [], waiting = {}, running = [] } = {}) {
+	const table = new Map();
+	const ids = new Set([...unread, ...Object.keys(waiting), ...running]);
+	for (const id of ids) {
+		const kind = waiting[id];
+		table.set(id, {
+			running: running.includes(id),
+			pendingInteraction: kind === undefined ? undefined : { kind },
+			completionUnread: unread.includes(id),
+			completionFailed: false,
+		});
+	}
+	return table;
+}
+
 /**
  * Boot the plugin against the mocked services.
+ * @param options.mode - 'modern' (DSH 0.3 service) or 'legacy' (DSH 0.2 property).
+ * @param options.nativeReadState - whether the sidebar ships its own read-state action.
  * @param options.folderSlot - whether the patched Workspace browser declares the folder seat.
+ * @param options.statusLate - whether the status service appears only after the first pass.
  */
 function boot({
-	marks = [],
 	rows = [],
 	archived = [],
-	phase = 'ready',
 	workspaces = [],
 	folders = [],
+	unread = [],
+	waiting = {},
+	running = [],
+	mode = 'modern',
+	nativeReadState = false,
 	folderSlot = false,
+	statusLate = false,
 } = {}) {
 	dom.reset();
-	const storage = createStorage();
-	if (marks.length > 0) storage.setItem(STORAGE_KEY, JSON.stringify(marks));
 
-	const sessionsList = createStore(listOfSessions(rows, phase));
+	const sessionsList = createStore(listOfSessions(rows));
 	const workspacesList = createStore({ items: workspaces, archivedSessionIds: archived });
-	const completionUnread = new Set();
-	const pending = new Map();
-	let publishCount = 0;
-	const status = createStore(new Map());
+	const status = createStore(statusTable({ unread, waiting, running }));
+	const marks = [];
 
-	const uiSession = {
-		completionUnread,
-		sessionStatus: status,
-		publishStatus() {
-			publishCount += 1;
-			const next = new Map();
-			for (const id of sessionsList.getSnapshot().ids) {
-				next.set(id, {
-					running: sessionsList.getSnapshot().byId[id].running,
-					pendingInteraction: pending.get(id),
-					completionUnread: completionUnread.has(id),
-				});
-			}
-			status.set(next);
+	const modernStatus = {
+		getSnapshot: () => status.getSnapshot(),
+		subscribe: (listener) => status.subscribe(listener),
+		mark: async (sessionId, want) => {
+			marks.push({ sessionId, want });
 		},
 	};
+
+	// DSH 0.2: the same table lives on the Session service, and the reminders are
+	// an in-memory Set the rows read directly. DSH 0.3 dropped both from there.
+	const completionUnread = new Set(unread);
+	let publishCount = 0;
+	const legacySession = {
+		completionUnread,
+		publishStatus() {
+			publishCount += 1;
+		},
+	};
+	if (mode === 'legacy') {
+		legacySession.sessionStatus = {
+			getSnapshot: () => status.getSnapshot(),
+			subscribe: (listener) => status.subscribe(listener),
+		};
+	}
+
+	let statusService = mode === 'modern' && !statusLate ? modernStatus : undefined;
+	const services = {
+		sessions: { list: sessionsList },
+		workspaces: { list: workspacesList },
+		uiSession: legacySession,
+		remoteAccess: {
+			source: () => ({ getSnapshot: () => nativeReadState }),
+		},
+	};
+	if (mode === 'legacy') services['uiSession.sessionStatus'] = undefined;
 
 	const folderRows = new Map();
 	for (const key of folders) {
@@ -255,17 +288,15 @@ function boot({
 	const effects = [];
 	const menus = [];
 	const slotRegistrations = [];
-	const windowListeners = new Map();
-	const window = {
-		localStorage: storage,
-		addEventListener: (type, handler) => windowListeners.set(type, handler),
-		removeEventListener: (type) => windowListeners.delete(type),
-	};
 	const loaded = [];
+	const window = { addEventListener: () => {}, removeEventListener: () => {} };
 	window.__ModuleLoader__ = { load: (mod) => loaded.push(mod) };
 
 	const ctx = {
-		get: (name) => ({ sessions: { list: sessionsList }, workspaces: { list: workspacesList }, uiSession })[name],
+		get: (name) => {
+			if (name === 'uiSession.sessionStatus') return statusService;
+			return services[name];
+		},
 		root: { get: () => undefined },
 		effect: (fn) => {
 			const dispose = fn();
@@ -274,15 +305,12 @@ function boot({
 		},
 		locale: {
 			bind: () => (key, params) => (params === undefined ? key : key + ':' + JSON.stringify(params)),
-			register: () => ({}) ,
+			register: () => ({}),
 		},
 		slots: {
-			// A declaration the patched browser never makes simply never fires, which is
-			// exactly how a stock DSH behaves.
 			inject: (key, callback) => {
-				if (key !== FOLDER_SLOT || !folderSlot) return () => {};
-				const dispose = callback();
-				return dispose;
+				if (key !== 'sidebar.workspace.row.trailing' || !folderSlot) return () => {};
+				return callback();
 			},
 			register: (options, component) => {
 				slotRegistrations.push({ options, component });
@@ -298,15 +326,13 @@ function boot({
 	};
 
 	global.window = window;
-	loaded.length = 0;
 	new Function('window', 'document', 'requestAnimationFrame', 'MutationObserver', fs.readFileSync(CLIENT, 'utf8'))(
 		window,
 		global.document,
 		global.requestAnimationFrame,
 		global.MutationObserver,
 	);
-	const mod = loaded[0];
-	const plugin = mod.factory(() => ({
+	const plugin = loaded[0].factory(() => ({
 		createElement: () => ({}),
 		StateDot: () => ({}),
 		IconCheckCircleOutline: () => ({}),
@@ -314,31 +340,20 @@ function boot({
 	plugin.apply(ctx);
 
 	return {
-		storage,
 		sessionsList,
 		workspacesList,
-		completionUnread,
-		pending,
 		status,
-		window,
-		windowListeners,
+		marks,
 		menus,
 		slotRegistrations,
 		folderRows,
-		body: dom.body,
 		get published() {
 			return publishCount;
 		},
-		/** Raise or clear the pending interaction of one Session, as the service would. */
-		setPending(sessionId, interaction = { kind: 'approval' }) {
-			if (interaction === null) pending.delete(sessionId);
-			else pending.set(sessionId, interaction);
-			uiSession.publishStatus();
-		},
-		/** Simulate another tab writing marks. */
-		otherTabWrites(value) {
-			storage.setItem(STORAGE_KEY, value);
-			windowListeners.get('storage')?.({ key: STORAGE_KEY });
+		/** Let the status service appear, as a later roster entry would. */
+		appearStatus() {
+			statusService = modernStatus;
+			sessionsList.set(listOfSessions(sessionsList.getSnapshot().ids.map((id) => sessionsList.getSnapshot().byId[id])));
 		},
 		/** Let the coalesced repaint run. */
 		paint() {
@@ -364,6 +379,17 @@ function boot({
 	};
 }
 
+const folder = (workspaceId, sessionIds) => ({
+	workspaceId,
+	path: 'C:\\' + workspaceId,
+	title: workspaceId,
+	sessionIds,
+	createdAt: '2026-11-01T00:00:00Z',
+});
+
+const A = 'ws-a';
+const B = 'ws-b';
+
 const results = [];
 function check(name, fn) {
 	try {
@@ -374,226 +400,290 @@ function check(name, fn) {
 	}
 }
 
-const A = 'ws-a';
-const B = 'ws-b';
-const folder = (workspaceId, sessionIds) => ({ workspaceId, path: 'C:\\' + workspaceId, title: workspaceId, sessionIds, createdAt: '2026-11-01T00:00:00Z' });
-
-// 1. A persisted mark restores the dot on the first pass after a reload.
-check('restores a persisted mark after reload', () => {
-	const app = boot({
-		marks: [{ id: 's1', armed: true }],
-		rows: [makeSession('s1'), makeSession('s2')],
-	});
-	assert.deepStrictEqual([...app.completionUnread], ['s1']);
-	app.dispose();
-});
-
-// 2. A mark made while the Session was open is armed on the first pass after reload.
-check('arms a mark that was made while the Session was open', () => {
-	const app = boot({ marks: [{ id: 's1', armed: false }], rows: [makeSession('s1')] });
-	assert.deepStrictEqual([...app.completionUnread], ['s1']);
-	assert.deepStrictEqual(JSON.parse(app.storage.getItem(STORAGE_KEY)), [{ id: 's1', armed: true }]);
-	app.dispose();
-});
-
-// 3. Archiving keeps the mark and drops only the dot; restoring brings it back.
-check('keeps the mark through archiving and restores the dot', () => {
-	const app = boot({ marks: [{ id: 's1', armed: true }], rows: [makeSession('s1')] });
-	assert.deepStrictEqual([...app.completionUnread], ['s1']);
-
-	app.workspacesList.set({ items: [], archivedSessionIds: ['s1'] });
-	assert.deepStrictEqual([...app.completionUnread], []);
-	assert.deepStrictEqual(JSON.parse(app.storage.getItem(STORAGE_KEY)), [{ id: 's1', armed: true }]);
-
-	app.workspacesList.set({ items: [], archivedSessionIds: [] });
-	assert.deepStrictEqual([...app.completionUnread], ['s1']);
-	app.dispose();
-});
-
-// 4. A mark on a running Session waits for it to finish.
-check('waits for a running Session before drawing the dot', () => {
-	const app = boot({ marks: [{ id: 's1', armed: true }], rows: [makeSession('s1', { running: true })] });
-	assert.deepStrictEqual([...app.completionUnread], []);
-
-	app.sessionsList.set(listOfSessions([makeSession('s1', { running: false })]));
-	assert.deepStrictEqual([...app.completionUnread], ['s1']);
-	app.dispose();
-});
-
-// 5. The status store alone re-runs the sync, without any list change.
-check('re-syncs from the status store', () => {
-	const app = boot({ marks: [{ id: 's1', armed: true }], rows: [makeSession('s1')] });
-	app.completionUnread.clear();
-	app.status.set(new Map([['s1', { running: false, completionUnread: false }]]));
-	assert.deepStrictEqual([...app.completionUnread], ['s1']);
-	app.dispose();
-});
-
-// 6. Another tab's mark is adopted, and a cleared mark disappears.
-check('adopts marks written by another tab', () => {
-	const app = boot({ rows: [makeSession('s1'), makeSession('s2')] });
-	assert.deepStrictEqual([...app.completionUnread], []);
-
-	app.otherTabWrites(JSON.stringify([{ id: 's2', armed: true }]));
-	assert.deepStrictEqual([...app.completionUnread], ['s2']);
-
-	app.otherTabWrites(JSON.stringify([]));
-	assert.deepStrictEqual([...app.completionUnread], []);
-	app.dispose();
-});
-
-// 7. A mark on a Session deleted from the list is dropped once the list is ready.
-check('drops a mark whose Session is gone', () => {
-	const app = boot({ marks: [{ id: 'gone', armed: true }], rows: [makeSession('s1')] });
-	assert.strictEqual(app.storage.getItem(STORAGE_KEY), '[]');
-	app.dispose();
-});
-
-// 8. Marks are held while the list is still loading.
-check('holds marks while the list is pending', () => {
-	const app = boot({ marks: [{ id: 's1', armed: true }], rows: [], phase: 'pending' });
-	assert.deepStrictEqual(JSON.parse(app.storage.getItem(STORAGE_KEY)), [{ id: 's1', armed: true }]);
-
-	app.sessionsList.set(listOfSessions([makeSession('s1')]));
-	assert.deepStrictEqual([...app.completionUnread], ['s1']);
-	app.dispose();
-});
-
-// 9. The context menu offers the right action and hides where it should.
-check('offers the toggle only where it applies', () => {
-	const app = boot({ marks: [{ id: 's1', armed: true }], rows: [makeSession('s1'), makeSession('s2')] });
-	const menu = app.menus.find((definition) => definition.id === 'session.unread');
-	assert.ok(menu, 'menu registered');
-	assert.strictEqual(menu.target, 'session');
-
-	const read = menu.resolve({ sessionId: 's1' });
-	assert.strictEqual(read[0].label, 'mark.read');
-	const unread = menu.resolve({ sessionId: 's2' });
-	assert.strictEqual(unread[0].label, 'mark.unread');
-
-	read[0].run();
-	assert.deepStrictEqual([...app.completionUnread], []);
-	assert.strictEqual(app.storage.getItem(STORAGE_KEY), '[]');
-
-	unread[0].run();
-	assert.deepStrictEqual([...app.completionUnread], ['s2']);
-
-	assert.deepStrictEqual(menu.resolve({ sessionId: 'missing' }), []);
-	app.dispose();
-});
-
-// 10. A dot the Session service raised on its own is left alone.
-check('leaves a dot the Session service raised alone', () => {
-	const app = boot({ rows: [makeSession('s1'), makeSession('s2')] });
-	app.completionUnread.add('s1');
-	app.sessionsList.set(listOfSessions([makeSession('s1'), makeSession('s2')]));
-	assert.deepStrictEqual([...app.completionUnread], ['s1']);
-	app.dispose();
-});
-
-// 11. Teardown removes the window listener and every store subscription.
-check('disposes cleanly', () => {
-	const app = boot({ rows: [makeSession('s1')] });
-	app.dispose();
-	assert.strictEqual(app.windowListeners.size, 0);
-	assert.strictEqual(app.sessionsList.listeners.size, 0);
-	assert.strictEqual(app.workspacesList.listeners.size, 0);
-	assert.strictEqual(app.status.listeners.size, 0);
-});
-
 // ------------------------------------------------------------- folder marks
 
-// 12. The fallback decorates a folder row with the dot and the count.
-check('fallback draws the folder mark', () => {
+// 1. A folder reports both states, each with its own number.
+check('draws the waiting and unread counts', () => {
 	const app = boot({
-		rows: [makeSession('s1'), makeSession('s2'), makeSession('s3')],
-		workspaces: [folder(A, ['s1', 's2']), folder(B, ['s3'])],
-		folders: [A, B],
+		rows: [makeSession('w1'), makeSession('w2'), makeSession('u1'), makeSession('u2'), makeSession('u3')],
+		workspaces: [folder(A, ['w1', 'w2', 'u1', 'u2', 'u3'])],
+		folders: [A],
+		waiting: { w1: 'approval', w2: 'question' },
+		unread: ['u1', 'u2', 'u3'],
 	});
-	app.completionUnread.add('s1');
-	app.completionUnread.add('s2');
-	app.completionUnread.add('s3');
-	app.sessionsList.set(listOfSessions([makeSession('s1'), makeSession('s2'), makeSession('s3')]));
 	app.paint();
 
-	assert.strictEqual(app.badgeCount(A), '2');
-	assert.strictEqual(app.badgeCount(B), '1');
+	assert.strictEqual(app.badgeCount(A, 'waiting'), '2');
+	assert.strictEqual(app.badgeCount(A, 'unread'), '3');
 	const badge = app.badge(A);
 	assert.strictEqual(badge.getAttribute('role'), 'img');
-	assert.ok(badge.getAttribute('aria-label').startsWith('folders.unread'));
+	assert.ok(badge.getAttribute('aria-label').includes('folders.waiting'));
+	assert.ok(badge.getAttribute('aria-label').includes('folders.unread'));
 	const row = app.folderRows.get(A);
 	assert.strictEqual(row.childNodes.indexOf(badge), row.childNodes.length - 2, 'mark sits before the actions');
 	app.dispose();
 });
 
-// 13. Archived, running, blank and subagent Sessions never reach a folder count.
-check('fallback skips Sessions that draw no dot', () => {
-	const app = boot({
-		rows: [
-			makeSession('arch'),
-			makeSession('run', { running: true }),
-			makeSession('blank', { blank: true }),
-			makeSession('sub', { origin: 'subagent' }),
-		],
-		archived: ['arch'],
-		workspaces: [folder(A, ['arch', 'run', 'blank', 'sub'])],
-		folders: [A],
-	});
-	for (const id of ['arch', 'run', 'blank', 'sub']) app.completionUnread.add(id);
-	app.sessionsList.set(listOfSessions(app.sessionsList.getSnapshot().ids.map((id) => app.sessionsList.getSnapshot().byId[id])));
-	app.paint();
-
-	assert.strictEqual(app.badge(A), null);
-	app.dispose();
-});
-
-// 14. A Session outside every folder is counted on the ungrouped row.
-check('fallback counts strays on the ungrouped row', () => {
-	const app = boot({
-		rows: [makeSession('s1'), makeSession('stray')],
-		workspaces: [folder(A, ['s1'])],
-		folders: [A, ''],
-	});
-	app.completionUnread.add('stray');
-	app.sessionsList.set(listOfSessions([makeSession('s1'), makeSession('stray')]));
-	app.paint();
-
-	assert.strictEqual(app.badgeCount(''), '1');
-	assert.strictEqual(app.badge(A), null);
-	app.dispose();
-});
-
-// 15. Clearing the reminder removes the mark, and a repaint never duplicates it.
-check('fallback clears and never duplicates', () => {
-	const app = boot({ rows: [makeSession('s1')], workspaces: [folder(A, ['s1'])], folders: [A] });
-	app.completionUnread.add('s1');
-	app.sessionsList.set(listOfSessions([makeSession('s1')]));
-	app.paint();
-	assert.strictEqual(app.badgeCount(A), '1');
-
-	app.paint();
-	assert.strictEqual(app.folderRows.get(A).querySelectorAll('[data-unread-folder-badge]').length, 1);
-
-	app.completionUnread.delete('s1');
-	app.sessionsList.set(listOfSessions([makeSession('s1')]));
-	app.paint();
-	assert.strictEqual(app.badge(A), null);
-	app.dispose();
-});
-
-// 16. With the patched browser the plugin registers the seat and draws nothing itself.
-check('slot mode registers the seat and leaves the DOM alone', () => {
+// 2. A Session that waits and is unread counts in both, exactly as its row shows two dots.
+check('counts a waiting Session that is also unread in both', () => {
 	const app = boot({
 		rows: [makeSession('s1')],
 		workspaces: [folder(A, ['s1'])],
 		folders: [A],
+		waiting: { s1: 'approval' },
+		unread: ['s1'],
+	});
+	app.paint();
+	assert.strictEqual(app.badgeCount(A, 'waiting'), '1');
+	assert.strictEqual(app.badgeCount(A, 'unread'), '1');
+	app.dispose();
+});
+
+// 3. Archived, blank, subagent and side Sessions never reach a folder count.
+check('skips Sessions that draw no row', () => {
+	const app = boot({
+		rows: [
+			makeSession('arch'),
+			makeSession('blank', { blank: true }),
+			makeSession('sub', { origin: 'subagent' }),
+			makeSession('side', { origin: 'side' }),
+		],
+		archived: ['arch'],
+		workspaces: [folder(A, ['arch', 'blank', 'sub', 'side'])],
+		folders: [A],
+		unread: ['arch', 'blank', 'sub', 'side'],
+		waiting: { arch: 'approval', blank: 'approval', sub: 'approval', side: 'approval' },
+	});
+	app.paint();
+	assert.strictEqual(app.badge(A), null);
+	app.dispose();
+});
+
+// 4. A Session outside every folder is counted on the ungrouped row.
+check('counts strays on the ungrouped row', () => {
+	const app = boot({
+		rows: [makeSession('s1'), makeSession('stray')],
+		workspaces: [folder(A, ['s1'])],
+		folders: [A, ''],
+		unread: ['stray'],
+	});
+	app.paint();
+	assert.strictEqual(app.badgeCount('', 'unread'), '1');
+	assert.strictEqual(app.badge(A), null);
+	app.dispose();
+});
+
+// 5. An approval raised inside a subagent lands on the parent folder, counted once.
+check('rolls a subagent approval up to its parent folder', () => {
+	const app = boot({
+		rows: [
+			makeSession('parent'),
+			makeSession('child', { origin: 'subagent', parentId: 'parent' }),
+			makeSession('other'),
+		],
+		workspaces: [folder(A, ['parent']), folder(B, ['other'])],
+		folders: [A, B],
+		waiting: { child: 'approval' },
+	});
+	app.paint();
+	assert.strictEqual(app.badgeCount(A, 'waiting'), '1', 'counted on the parent folder');
+	assert.strictEqual(app.badge(B), null);
+
+	app.status.set(statusTable({ waiting: { child: 'approval', parent: 'approval' } }));
+	app.paint();
+	assert.strictEqual(app.badgeCount(A, 'waiting'), '1', 'parent and its child count once');
+	app.dispose();
+});
+
+// 6. Answering the interaction clears only the yellow segment.
+check('clears the waiting segment alone', () => {
+	const app = boot({
+		rows: [makeSession('s1'), makeSession('s2')],
+		workspaces: [folder(A, ['s1', 's2'])],
+		folders: [A],
+		waiting: { s1: 'approval' },
+		unread: ['s2'],
+	});
+	app.paint();
+	assert.strictEqual(app.badgeCount(A, 'waiting'), '1');
+	assert.strictEqual(app.badgeCount(A, 'unread'), '1');
+
+	app.status.set(statusTable({ unread: ['s2'] }));
+	app.paint();
+	assert.strictEqual(app.badgeCount(A, 'waiting'), null, 'yellow segment hidden');
+	assert.strictEqual(app.badgeCount(A, 'unread'), '1', 'green segment kept');
+	app.dispose();
+});
+
+// 7. Repainting never duplicates the badge and keeps one pair per kind.
+check('keeps one badge with two segments', () => {
+	const app = boot({
+		rows: [makeSession('s1')],
+		workspaces: [folder(A, ['s1'])],
+		folders: [A],
+		waiting: { s1: 'plan-review' },
+	});
+	app.paint();
+	app.paint();
+	app.paint();
+	const badges = app.folderRows.get(A).querySelectorAll('[data-unread-folder-badge]');
+	assert.strictEqual(badges.length, 1);
+	assert.strictEqual(badges[0].querySelectorAll('[data-kind]').length, 2);
+	app.dispose();
+});
+
+// 8. An interaction kind the row never draws lights no folder either.
+check('ignores an invisible interaction kind', () => {
+	const app = boot({
+		rows: [makeSession('s1')],
+		workspaces: [folder(A, ['s1'])],
+		folders: [A],
+		waiting: { s1: 'internal-housekeeping' },
+	});
+	app.paint();
+	assert.strictEqual(app.badge(A), null);
+	app.dispose();
+});
+
+// 9. A running Session still counts while it waits, and keeps its unread dot.
+check('counts a running Session that waits or is unread', () => {
+	const app = boot({
+		rows: [makeSession('run', { running: true }), makeSession('busy', { running: true })],
+		workspaces: [folder(A, ['run', 'busy'])],
+		folders: [A],
+		waiting: { run: 'approval' },
+		unread: ['busy'],
+		running: ['run', 'busy'],
+	});
+	app.paint();
+	assert.strictEqual(app.badgeCount(A, 'waiting'), '1');
+	assert.strictEqual(app.badgeCount(A, 'unread'), '1');
+	app.dispose();
+});
+
+// 10. A folder with nothing to report draws nothing.
+check('draws nothing for a clear folder', () => {
+	const app = boot({
+		rows: [makeSession('s1')],
+		workspaces: [folder(A, ['s1'])],
+		folders: [A],
+	});
+	app.paint();
+	assert.strictEqual(app.badge(A), null);
+	app.dispose();
+});
+
+// 11. The status service may arrive after the plugin activates.
+check('picks the status service up when it appears', () => {
+	const app = boot({
+		rows: [makeSession('s1')],
+		workspaces: [folder(A, ['s1'])],
+		folders: [A],
+		unread: ['s1'],
+		statusLate: true,
+	});
+	app.paint();
+	assert.strictEqual(app.badge(A), null, 'nothing to count yet');
+
+	app.appearStatus();
+	app.paint();
+	assert.strictEqual(app.badgeCount(A, 'unread'), '1');
+	app.dispose();
+});
+
+// ------------------------------------------------------------- read-state
+
+// 12. Where DSH ships its own action, the plugin stays out of the menu.
+check('hides its action when the sidebar has one', () => {
+	const app = boot({
+		rows: [makeSession('s1')],
+		nativeReadState: true,
+	});
+	const menu = app.menus.find((definition) => definition.id === 'session.unread');
+	assert.deepStrictEqual(menu.resolve({ sessionId: 's1' }), []);
+	app.dispose();
+});
+
+// 13. Without one, the plugin offers the action and marks through the service.
+check('offers its action when the sidebar has none', () => {
+	const app = boot({
+		rows: [makeSession('s1'), makeSession('s2')],
+		unread: ['s1'],
+	});
+	const menu = app.menus.find((definition) => definition.id === 'session.unread');
+	assert.strictEqual(menu.target, 'session');
+
+	assert.strictEqual(menu.resolve({ sessionId: 's1' })[0].label, 'mark.read');
+	const unread = menu.resolve({ sessionId: 's2' });
+	assert.strictEqual(unread[0].label, 'mark.unread');
+
+	unread[0].run();
+	assert.deepStrictEqual(app.marks, [{ sessionId: 's2', want: true }]);
+
+	menu.resolve({ sessionId: 's1' })[0].run();
+	assert.deepStrictEqual(app.marks[1], { sessionId: 's1', want: false });
+
+	assert.deepStrictEqual(menu.resolve({ sessionId: 'missing' }), []);
+	app.dispose();
+});
+
+// 14. The action is hidden for running, blank, subagent, archived and side Sessions.
+check('offers the action only where it applies', () => {
+	const app = boot({
+		rows: [
+			makeSession('run', { running: true }),
+			makeSession('blank', { blank: true }),
+			makeSession('sub', { origin: 'subagent' }),
+			makeSession('side', { origin: 'side' }),
+			makeSession('arch'),
+			makeSession('ok'),
+		],
+		archived: ['arch'],
+	});
+	const menu = app.menus.find((definition) => definition.id === 'session.unread');
+	for (const id of ['run', 'blank', 'sub', 'side', 'arch']) {
+		assert.deepStrictEqual(menu.resolve({ sessionId: id }), [], id + ' must not offer the action');
+	}
+	assert.strictEqual(menu.resolve({ sessionId: 'ok' }).length, 1);
+	app.dispose();
+});
+
+// ------------------------------------------------------------ older DSH
+
+// 15. DSH 0.2 kept the table on the Session service and the marks in a Set.
+check('works on the 0.2 shape', () => {
+	const app = boot({
+		rows: [makeSession('s1')],
+		workspaces: [folder(A, ['s1'])],
+		folders: [A],
+		unread: ['s1'],
+		mode: 'legacy',
+	});
+	app.paint();
+	assert.strictEqual(app.badgeCount(A, 'unread'), '1', 'folder mark from the legacy table');
+
+	const menu = app.menus.find((definition) => definition.id === 'session.unread');
+	const item = menu.resolve({ sessionId: 's1' })[0];
+	assert.strictEqual(item.label, 'mark.read');
+	item.run();
+	assert.strictEqual(app.published, 1, 'publishStatus asked for a repaint');
+	app.dispose();
+});
+
+// ------------------------------------------------------------------ misc
+
+// 16. With the patched browser the plugin registers the seat and draws nothing itself.
+check('registers the seat and leaves the DOM alone', () => {
+	const app = boot({
+		rows: [makeSession('s1')],
+		workspaces: [folder(A, ['s1'])],
+		folders: [A],
+		unread: ['s1'],
 		folderSlot: true,
 	});
-	app.completionUnread.add('s1');
-	app.sessionsList.set(listOfSessions([makeSession('s1')]));
 	app.paint();
 
-	const seat = app.slotRegistrations.find((entry) => entry.options.name === FOLDER_SLOT);
+	const seat = app.slotRegistrations.find((entry) => entry.options.name === 'sidebar.workspace.row.trailing');
 	assert.ok(seat, 'folder seat registered');
 	assert.strictEqual(seat.options.id, 'unread-folder-mark');
 	assert.strictEqual(seat.options.locale, 'sessionUnreadToggle');
@@ -608,151 +698,25 @@ check('dictionaries carry the folder labels', () => {
 	for (const key of ["'folders.unread'", "'folders.waiting'"]) {
 		assert.ok(source.includes(key), 'missing ' + key);
 	}
-	const locales = source.match(/\b(en|ru|zh):\s*\{/g) ?? [];
-	assert.strictEqual(locales.length, 3, 'three locales');
+	assert.strictEqual((source.match(/\b(en|ru|zh):\s*\{/g) ?? []).length, 3, 'three locales');
 });
 
-// 18. A folder whose Sessions wait for an answer shows the yellow dot and its count.
-check('fallback draws the waiting mark', () => {
-	const app = boot({
-		rows: [makeSession('s1'), makeSession('s2'), makeSession('s3')],
-		workspaces: [folder(A, ['s1', 's2']), folder(B, ['s3'])],
-		folders: [A, B],
-	});
-	app.setPending('s1');
-	app.setPending('s2');
-	app.paint();
-
-	assert.strictEqual(app.badgeCount(A, 'waiting'), '2');
-	assert.strictEqual(app.badgeCount(A, 'unread'), null, 'no green segment while nothing finished');
-	assert.strictEqual(app.badge(B), null);
-	const badge = app.badge(A);
-	assert.strictEqual(badge.querySelectorAll('[data-kind]').length, 2, 'both segments exist');
-	assert.ok(badge.getAttribute('aria-label').startsWith('folders.waiting'));
-	app.dispose();
-});
-
-// 19. Waiting and unread are counted apart, each with its own number.
-check('fallback counts waiting and unread separately', () => {
-	const app = boot({
-		rows: [makeSession('wait1'), makeSession('wait2'), makeSession('done1')],
-		workspaces: [folder(A, ['wait1', 'wait2', 'done1'])],
-		folders: [A],
-	});
-	app.completionUnread.add('done1');
-	app.setPending('wait1');
-	app.setPending('wait2');
-	app.paint();
-
-	assert.strictEqual(app.badgeCount(A, 'waiting'), '2');
-	assert.strictEqual(app.badgeCount(A, 'unread'), '1');
-	const label = app.badge(A).getAttribute('aria-label');
-	assert.ok(label.includes('folders.waiting'), 'waiting label present');
-	assert.ok(label.includes('folders.unread'), 'unread label present');
-	assert.ok(label.includes(';'), 'labels joined');
-	app.dispose();
-});
-
-// 20. An approval raised inside a subagent lands on the folder of the row above it, once.
-check('fallback rolls a subagent approval up to its parent folder', () => {
-	const app = boot({
-		rows: [
-			makeSession('parent'),
-			makeSession('child', { origin: 'subagent', parentId: 'parent' }),
-			makeSession('other'),
-		],
-		workspaces: [folder(A, ['parent']), folder(B, ['other'])],
-		folders: [A, B],
-	});
-	app.setPending('child');
-	app.paint();
-	assert.strictEqual(app.badgeCount(A, 'waiting'), '1', 'counted on the parent folder');
-	assert.strictEqual(app.badge(B), null);
-
-	app.setPending('parent');
-	app.paint();
-	assert.strictEqual(app.badgeCount(A, 'waiting'), '1', 'parent and its child count once');
-
-	app.setPending('child', null);
-	app.setPending('parent', null);
-	app.paint();
-	assert.strictEqual(app.badge(A), null);
-	app.dispose();
-});
-
-// 21. A waiting Session is counted even while it still runs, and archiving drops it.
-check('fallback counts a running wait and skips archived ones', () => {
-	const app = boot({
-		rows: [makeSession('run', { running: true }), makeSession('arch')],
-		archived: ['arch'],
-		workspaces: [folder(A, ['run', 'arch'])],
-		folders: [A],
-	});
-	app.setPending('run');
-	app.setPending('arch');
-	app.paint();
-
-	assert.strictEqual(app.badgeCount(A, 'waiting'), '1', 'running wait counts, archived does not');
-	app.dispose();
-});
-
-// 22. Answering the interaction clears only the yellow segment.
-check('fallback clears the waiting segment alone', () => {
-	const app = boot({
-		rows: [makeSession('s1'), makeSession('s2')],
-		workspaces: [folder(A, ['s1', 's2'])],
-		folders: [A],
-	});
-	app.completionUnread.add('s2');
-	app.setPending('s1');
-	app.paint();
-	assert.strictEqual(app.badgeCount(A, 'waiting'), '1');
-	assert.strictEqual(app.badgeCount(A, 'unread'), '1');
-
-	app.setPending('s1', null);
-	app.paint();
-	assert.strictEqual(app.badgeCount(A, 'waiting'), null, 'yellow segment hidden');
-	assert.strictEqual(app.badgeCount(A, 'unread'), '1', 'green segment kept');
-	assert.strictEqual(app.badge(A).querySelectorAll('[data-unread-folder-badge]').length, 0, 'no nested badge');
-	app.dispose();
-});
-
-// 23. Repainting never duplicates the badge and keeps one pair per kind.
-check('fallback keeps one badge with two segments', () => {
-	const app = boot({ rows: [makeSession('s1')], workspaces: [folder(A, ['s1'])], folders: [A] });
-	app.setPending('s1');
-	app.paint();
-	app.paint();
-	app.paint();
-	const badges = app.folderRows.get(A).querySelectorAll('[data-unread-folder-badge]');
-	assert.strictEqual(badges.length, 1);
-	assert.strictEqual(badges[0].querySelectorAll('[data-kind]').length, 2);
-	app.dispose();
-});
-
-// 24. An interaction kind the row never draws lights no folder either.
-check('fallback ignores an invisible interaction kind', () => {
-	const app = boot({ rows: [makeSession('s1')], workspaces: [folder(A, ['s1'])], folders: [A] });
-	app.setPending('s1', { kind: 'internal-housekeeping' });
-	app.paint();
-	assert.strictEqual(app.badge(A), null);
-	app.dispose();
-});
-
-// 25. A waiting Session that still carries a reminder counts once, as waiting.
-check('fallback counts a waiting Session only as waiting', () => {
+// 18. Teardown removes the badge, the stylesheet and every subscription.
+check('disposes cleanly', () => {
 	const app = boot({
 		rows: [makeSession('s1')],
 		workspaces: [folder(A, ['s1'])],
 		folders: [A],
+		unread: ['s1'],
 	});
-	app.completionUnread.add('s1');
-	app.setPending('s1');
 	app.paint();
-
-	assert.strictEqual(app.badgeCount(A, 'waiting'), '1');
-	assert.strictEqual(app.badgeCount(A, 'unread'), null, 'the row draws one primary dot');
+	assert.ok(app.badge(A), 'mark drawn');
 	app.dispose();
+	assert.strictEqual(app.badge(A), null, 'mark removed');
+	assert.strictEqual(app.sessionsList.listeners.size, 0);
+	assert.strictEqual(app.workspacesList.listeners.size, 0);
+	assert.strictEqual(app.status.listeners.size, 0);
+	assert.strictEqual(dom.head.querySelectorAll('[data-unread-folder-style]').length, 0, 'style removed');
 });
 
 const width = Math.max(...results.map(([state, name]) => name.length));

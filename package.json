@@ -1,8 +1,8 @@
 {
   "name": "dsh-session-unread-toggle",
-  "version": "1.1.2",
+  "version": "1.1.3",
   "type": "module",
-  "description": "Adds a Session context-menu action that marks a finished Session as unread again (restoring the sidebar's green completion dot), and shows both an unread and a waiting count on the folder that holds those Sessions.",
+  "description": "Shows waiting and unread counts on each sidebar folder, and restores a Session's unread mark through the DSH read-state API where the sidebar has no action of its own.",
   "main": "index.js",
   "exports": {
     ".": "./index.js",

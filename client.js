@@ -6,9 +6,6 @@ window.__ModuleLoader__.load({
 
 		const NS = 'sessionUnreadToggle';
 
-		/** Browser-local marks survive a reload, unlike the process-local reminder set. */
-		const STORAGE_KEY = 'dsh.sessionUnreadMarks.v1';
-
 		/** The folder-row seat this plugin prefers when the Workspace browser declares it. */
 		const FOLDER_SLOT = 'sidebar.workspace.row.trailing';
 
@@ -21,6 +18,24 @@ window.__ModuleLoader__.load({
 		const BADGE_ATTRIBUTE = 'data-unread-folder-badge';
 		const BADGE_SELECTOR = '[' + BADGE_ATTRIBUTE + ']';
 		const STYLE_ATTRIBUTE = 'data-unread-folder-style';
+
+		/** The two things a folder row reports, in the order it draws them. */
+		const FOLDER_KINDS = ['waiting', 'unread'];
+
+		/** Folder colors: the sidebar's own warning and completion tokens. */
+		const FOLDER_DOT_COLOR = {
+			waiting: 'var(--dsw-alias-state-warn-primary, #d99a2b)',
+			unread: 'var(--dsw-alias-state-success-primary, currentColor)',
+		};
+
+		/** A folder with nothing to report. */
+		const NO_MARKS = { waiting: 0, unread: 0 };
+
+		/** Interaction kinds the Session row turns into a warning dot. */
+		const WAITING_KINDS = new Set(['approval', 'plan-review', 'question']);
+
+		/** Origins the sidebar never renders as a row of its own. */
+		const HIDDEN_ORIGINS = new Set(['subagent', 'side']);
 
 		const DICTIONARIES = {
 			en: {
@@ -42,18 +57,6 @@ window.__ModuleLoader__.load({
 				'folders.waiting': '等待回答的会话：{n}',
 			},
 		};
-
-		/** The two things a folder row reports, in the order it draws them. */
-		const FOLDER_KINDS = ['waiting', 'unread'];
-
-		/** Folder colors: the sidebar's own warning and completion tokens. */
-		const FOLDER_DOT_COLOR = {
-			waiting: 'var(--dsw-alias-state-warn-primary, #d99a2b)',
-			unread: 'var(--dsw-alias-state-success-primary, currentColor)',
-		};
-
-		/** A folder with nothing to report. */
-		const NO_MARKS = { waiting: 0, unread: 0 };
 
 		/**
 		 * Folder marks borrow the row's geometry: one dot-and-count pair per kind,
@@ -97,115 +100,6 @@ window.__ModuleLoader__.load({
 			'}',
 		].join('\n');
 
-		/**
-		 * Read the persisted marks.
-		 * @returns map of Session id to whether the reader has already left that Session since marking it.
-		 */
-		function readMarks() {
-			const marks = new Map();
-			try {
-				const raw = window.localStorage.getItem(STORAGE_KEY);
-				if (raw === null) return marks;
-				const parsed = JSON.parse(raw);
-				if (!Array.isArray(parsed)) return marks;
-				for (const entry of parsed) {
-					if (typeof entry === 'string') marks.set(entry, true);
-					else if (entry !== null && typeof entry === 'object' && typeof entry.id === 'string') {
-						marks.set(entry.id, entry.armed === true);
-					}
-				}
-			} catch (_error) {
-				// A corrupt or unavailable storage drops the marks instead of failing the page.
-			}
-			return marks;
-		}
-
-		/**
-		 * Persist the marks.
-		 * @param marks - current mark map.
-		 */
-		function writeMarks(marks) {
-			try {
-				const rows = [];
-				for (const [id, armed] of marks) rows.push({ id, armed });
-				window.localStorage.setItem(STORAGE_KEY, JSON.stringify(rows));
-			} catch (_error) {
-				// Storage quota or a private window keeps the marks for this page only.
-			}
-		}
-
-		/**
-		 * Whether two mark maps say the same thing.
-		 * @param left - first map.
-		 * @param right - second map.
-		 * @returns whether both hold the same ids with the same armed flags.
-		 */
-		function sameMarks(left, right) {
-			if (left.size !== right.size) return false;
-			for (const [id, armed] of left) {
-				if (right.get(id) !== armed) return false;
-			}
-			return true;
-		}
-
-		/**
-		 * Mark set plus the observable face the context menu re-resolves from.
-		 * @returns the store used by this plugin.
-		 */
-		function createMarkStore() {
-			let marks = readMarks();
-			let snapshot = new Set(marks.keys());
-			const listeners = new Set();
-			const notify = () => {
-				snapshot = new Set(marks.keys());
-				for (const listener of [...listeners]) {
-					try {
-						listener();
-					} catch (_error) {
-						// One broken subscriber must not stop the others.
-					}
-				}
-			};
-			const publish = () => {
-				notify();
-				writeMarks(marks);
-			};
-			return {
-				source: {
-					getSnapshot: () => snapshot,
-					subscribe(listener) {
-						listeners.add(listener);
-						return () => {
-							listeners.delete(listener);
-						};
-					},
-				},
-				has: (sessionId) => snapshot.has(sessionId),
-				entries: () => [...marks],
-				mark(sessionId, armed) {
-					if (marks.get(sessionId) === armed) return;
-					marks.set(sessionId, armed);
-					publish();
-				},
-				clear(sessionId) {
-					if (!marks.delete(sessionId)) return;
-					publish();
-				},
-				/**
-				 * Adopt the marks another tab or window wrote. The reload is not
-				 * written back, so two tabs cannot echo the same value at each other.
-				 * @returns whether anything changed.
-				 */
-				reload() {
-					const next = readMarks();
-					if (sameMarks(marks, next)) return false;
-					marks = next;
-					notify();
-					return true;
-				},
-			};
-		}
-
 		/** The green completion dot, exactly as a Session row draws it. */
 		function UnreadDotIcon() {
 			return React.createElement(primitives.StateDot, { state: 'done', size: 10 });
@@ -222,151 +116,115 @@ window.__ModuleLoader__.load({
 				const sessions = ctx.get('sessions');
 				const workspaces = ctx.get('workspaces');
 				const t = ctx.locale.bind(NS);
-				const marks = createMarkStore();
 
-				/** The Client Session service that owns the process-local completion reminders. */
-				const sessionService = () => {
-					const direct = ctx.get('uiSession');
-					if (direct !== undefined) return direct;
+				/**
+				 * Resolve a service by name without depending on the order the roster
+				 * declares it in.
+				 * @param name - the service name.
+				 * @returns the service, or undefined while it is absent.
+				 */
+				const service = (name) => {
 					try {
-						return ctx.root.get('uiSession');
+						const direct = ctx.get(name);
+						if (direct !== undefined) return direct;
+					} catch (_error) {
+						// An unregistered name throws on some Cordis versions.
+					}
+					try {
+						return ctx.root.get(name);
 					} catch (_error) {
 						return undefined;
 					}
 				};
 
+				/**
+				 * The Session status table. DSH 0.3 serves it as `uiSession.sessionStatus`;
+				 * 0.2 exposed the same shape as a property of the Session service.
+				 * @returns the store, or undefined while the service is absent.
+				 */
+				const statusStore = () => {
+					const own = service('uiSession.sessionStatus');
+					if (own?.getSnapshot !== undefined) return own;
+					const legacy = service('uiSession')?.sessionStatus;
+					if (legacy?.getSnapshot !== undefined) return legacy;
+					return undefined;
+				};
+
 				const listOf = () => sessions.list.getSnapshot();
-				const isMain = (row) => (row?.retainedBy?.mainView ?? 0) > 0;
+				const statusesOf = () => {
+					const snapshot = statusStore()?.getSnapshot?.();
+					return snapshot instanceof Map ? snapshot : undefined;
+				};
 				const isArchived = (sessionId) =>
 					workspaces.list.getSnapshot().archivedSessionIds.includes(sessionId);
-				/** Whether the Session ever ran a prompt, so "finished" means something. */
-				const hasPrompt = (row) => row?.projectionValues?.sessionListMetadata?.lastPromptAt != null;
+				/** Whether the sidebar renders this Session as a row of its own. */
+				const listed = (row) => row !== undefined && row.blank !== true && !HIDDEN_ORIGINS.has(row.origin);
+				/** A Session waits while its pending interaction still shows on the row. */
+				const waits = (statuses, sessionId) =>
+					WAITING_KINDS.has(statuses.get(sessionId)?.pendingInteraction?.kind);
 
 				/**
-				 * Reminders this plugin put into `completionUnread`. They are withdrawn
-				 * when their mark goes away, including a mark cleared in another tab,
-				 * while a dot the Session service raised on its own is left alone.
+				 * Whether the sidebar already offers its own read-state action for this
+				 * Session. DSH 0.3 ships one, and a second identical item in the menu
+				 * would only confuse.
+				 * @param sessionId - the Session the menu is opened on.
+				 * @returns whether the built-in action is available.
 				 */
-				const owned = new Set();
-
-				/**
-				 * Mirror the marks onto the Session service's own completion reminders.
-				 * A mark keeps its dot until the reader opens that Session again; the
-				 * Session they are looking at right now stays read, and its dot appears
-				 * once they leave it. An archived Session keeps its mark but draws no
-				 * dot, so the mark is waiting when the Session is restored.
-				 */
-				let syncing = false;
-				const sync = () => {
-					// Publishing the status re-enters this function through its own
-					// subscription; the pass in flight has already read every mark.
-					if (syncing) return;
-					const uiSession = sessionService();
-					const unread = uiSession?.completionUnread;
-					if (!(unread instanceof Set)) return;
-					syncing = true;
+				const nativeReadState = (sessionId) => {
+					const remoteAccess = service('remoteAccess');
+					if (remoteAccess?.source === undefined) return false;
 					try {
-						const list = listOf();
-						let changed = false;
-						for (const [sessionId, armed] of marks.entries()) {
-							const row = list.byId[sessionId];
-							if (row === undefined) {
-								if (list.phase === 'ready') marks.clear(sessionId);
-								continue;
-							}
-							if (isArchived(sessionId)) {
-								// An archived row draws no status dot: hold the mark, drop only the reminder.
-								owned.delete(sessionId);
-								if (unread.delete(sessionId)) changed = true;
-								continue;
-							}
-							const main = isMain(row);
-							if (main && armed) {
-								// The reader came back: the reminder is served.
-								marks.clear(sessionId);
-								owned.delete(sessionId);
-								if (unread.delete(sessionId)) changed = true;
-								continue;
-							}
-							if (!main && !armed) marks.mark(sessionId, true);
-							if (main) {
-								owned.delete(sessionId);
-								if (unread.delete(sessionId)) changed = true;
-								continue;
-							}
-							if (row.running === true) continue;
-							if (!unread.has(sessionId)) {
-								unread.add(sessionId);
-								changed = true;
-							}
-							owned.add(sessionId);
-						}
-						// A mark that is gone, wherever it was cleared, takes its dot with it.
-						for (const sessionId of [...owned]) {
-							if (marks.has(sessionId)) continue;
-							owned.delete(sessionId);
-							if (unread.delete(sessionId)) changed = true;
-						}
-						if (changed && typeof uiSession.publishStatus === 'function') uiSession.publishStatus();
-					} finally {
-						syncing = false;
+						return remoteAccess.source('session', sessionId, 'sessionStatus/mark')?.getSnapshot?.() === true;
+					} catch (_error) {
+						return false;
 					}
-				};
-
-				/** Turn the reminder on or off for one Session. */
-				const setUnread = (sessionId, want) => {
-					const uiSession = sessionService();
-					const unread = uiSession?.completionUnread;
-					if (want) {
-						const row = listOf().byId[sessionId];
-						marks.mark(sessionId, !isMain(row));
-					} else {
-						marks.clear(sessionId);
-						owned.delete(sessionId);
-						if (unread instanceof Set && unread.delete(sessionId) && typeof uiSession.publishStatus === 'function') {
-							uiSession.publishStatus();
-						}
-					}
-					sync();
 				};
 
 				/**
-				 * Count what each folder row must report, from the very status store the
+				 * Turn the unread mark on or off for one Session through whichever API
+				 * the running DSH offers.
+				 * @param sessionId - the Session to mark.
+				 * @param want - whether it should read as unread.
+				 * @returns whether the mark was applied.
+				 */
+				const markUnread = async (sessionId, want) => {
+					const status = statusStore();
+					if (typeof status?.mark === 'function') {
+						await status.mark(sessionId, want);
+						return true;
+					}
+					// 0.2 kept the reminder set in memory, and the row read it directly.
+					const uiSession = service('uiSession');
+					const unread = uiSession?.completionUnread;
+					if (!(unread instanceof Set)) return false;
+					if (want) unread.add(sessionId);
+					else unread.delete(sessionId);
+					if (typeof uiSession.publishStatus === 'function') uiSession.publishStatus();
+					return true;
+				};
+
+				/**
+				 * Count what each folder row must report, from the very status table the
 				 * sidebar draws its own dots from, so a folder never promises a dot that
 				 * is absent inside it.
 				 *
-				 * Waiting counts the Sessions whose pending interaction is unanswered;
-				 * unread counts the finished ones the completion reminders still hold.
-				 * Each has its own number, and a Session can be in only one of them: a
-				 * Session that waits has not finished.
+				 * DSH 0.3 shows a warning dot and a completion dot at the same time, so
+				 * the two counts are independent: a Session can be waiting and unread.
 				 * @returns map of workspace id ('' for ungrouped) to its counts.
 				 */
 				const collectFolderMarks = () => {
 					const marks = new Map();
+					const statuses = statusesOf();
+					if (statuses === undefined) return marks;
 					const list = listOf();
 					const rows = list.byId ?? {};
 					const snapshot = workspaces.list.getSnapshot();
 					const archived = new Set(snapshot.archivedSessionIds ?? []);
-					const unread = sessionService()?.completionUnread;
-					const statuses = sessionService()?.sessionStatus?.getSnapshot?.();
-					const statusOf = (sessionId) => (statuses instanceof Map ? statuses.get(sessionId) : undefined);
 
-					/** Archived, blank and subagent Sessions have no row of their own. */
-					const listed = (sessionId) => {
+					const visible = (sessionId) => {
 						if (archived.has(sessionId)) return false;
-						const row = rows[sessionId];
-						return row !== undefined && row.blank !== true && row.origin !== 'subagent';
+						return listed(rows[sessionId]);
 					};
-					/**
-					 * The interaction kinds the Session row draws a warning dot for. Any
-					 * other kind draws nothing there, so it must not light a folder either.
-					 */
-					const visiblePending = (status) => {
-						const kind = status?.pendingInteraction?.kind;
-						return kind === 'approval' || kind === 'plan-review' || kind === 'question';
-					};
-					/** A Session waits while such an interaction is still unanswered. */
-					const waits = (sessionId) => visiblePending(statusOf(sessionId));
 
 					const membership = new Map();
 					const accounted = new Set();
@@ -374,14 +232,14 @@ window.__ModuleLoader__.load({
 						const ids = [];
 						for (const sessionId of item.sessionIds ?? []) {
 							accounted.add(sessionId);
-							if (listed(sessionId)) ids.push(sessionId);
+							if (visible(sessionId)) ids.push(sessionId);
 						}
 						membership.set(item.workspaceId, ids);
 					}
 					// Sessions outside every folder land on the ungrouped row.
 					membership.set(
 						'',
-						(list.ids ?? []).filter((id) => !accounted.has(id) && listed(id)),
+						(list.ids ?? []).filter((id) => !accounted.has(id) && visible(id)),
 					);
 
 					const workspaceOf = new Map();
@@ -403,15 +261,17 @@ window.__ModuleLoader__.load({
 						ids.add(rowId);
 					};
 					for (const [workspaceId, ids] of membership) {
-						for (const id of ids) if (waits(id)) addWaiting(workspaceId, id);
+						for (const id of ids) if (waits(statuses, id)) addWaiting(workspaceId, id);
 					}
-					for (const [sessionId, status] of statuses instanceof Map ? statuses : []) {
-						if (!visiblePending(status)) continue;
+					for (const [sessionId] of statuses) {
+						if (!waits(statuses, sessionId)) continue;
 						if (workspaceOf.has(sessionId) || archived.has(sessionId)) continue;
 						let cursor = rows[sessionId];
+						const seen = new Set();
 						for (let depth = 0; cursor !== undefined && depth < 12; depth += 1) {
 							const parentId = cursor.parentId;
-							if (parentId === undefined) break;
+							if (parentId === undefined || seen.has(parentId)) break;
+							seen.add(parentId);
 							if (workspaceOf.has(parentId)) {
 								addWaiting(workspaceOf.get(parentId), parentId);
 								break;
@@ -423,9 +283,7 @@ window.__ModuleLoader__.load({
 					for (const [workspaceId, ids] of membership) {
 						let finished = 0;
 						for (const id of ids) {
-							// The row shows one primary dot: waiting and running both outrank completion.
-							if (rows[id].running === true || waits(id)) continue;
-							if (unread instanceof Set && unread.has(id)) finished += 1;
+							if (statuses.get(id)?.completionUnread === true) finished += 1;
 						}
 						const awaiting = waiting.get(workspaceId)?.size ?? 0;
 						if (finished > 0 || awaiting > 0) marks.set(workspaceId, { waiting: awaiting, unread: finished });
@@ -481,7 +339,7 @@ window.__ModuleLoader__.load({
 					React.useEffect(() => {
 						const bumpOnce = () => bump((value) => value + 1);
 						const disposers = [sessions.list.subscribe(bumpOnce), workspaces.list.subscribe(bumpOnce)];
-						const status = sessionService()?.sessionStatus;
+						const status = statusStore();
 						if (status?.subscribe !== undefined) disposers.push(status.subscribe(bumpOnce));
 						return () => {
 							for (const dispose of disposers) dispose();
@@ -520,69 +378,30 @@ window.__ModuleLoader__.load({
 
 				ctx.effect(() => ctx.locale.register(NS, DICTIONARIES), 'session-unread: dictionaries');
 
-				ctx.effect(
-					() => {
-						let statusDispose;
-						/**
-						 * Follow the status store as well, so a dot returns after a reload
-						 * and after a running Session finishes, not only when the list
-						 * itself changes. The service is looked up again on every list
-						 * change in case it was not reachable yet.
-						 */
-						const bindStatus = () => {
-							if (statusDispose !== undefined) return;
-							const status = sessionService()?.sessionStatus;
-							if (status?.subscribe === undefined) return;
-							statusDispose = status.subscribe(sync);
-						};
-						const disposers = [
-							sessions.list.subscribe(() => {
-								bindStatus();
-								sync();
-							}),
-							workspaces.list.subscribe(sync),
-						];
-						bindStatus();
-						sync();
-						return () => {
-							for (const dispose of disposers) dispose();
-							if (statusDispose !== undefined) statusDispose();
-						};
-					},
-					'session-unread: reminder sync',
-				);
-
-				ctx.effect(
-					() => {
-						/** Another tab marked a Session, so this one adopts the marks and redraws. */
-						const onStorage = (event) => {
-							if (event.key !== null && event.key !== STORAGE_KEY) return;
-							if (marks.reload()) sync();
-						};
-						window.addEventListener('storage', onStorage);
-						return () => window.removeEventListener('storage', onStorage);
-					},
-					'session-unread: cross-window marks',
-				);
-
+				/**
+				 * The sidebar's own read-state action, registered only where DSH does not
+				 * offer one itself, so the menu never shows the same item twice.
+				 */
 				const menuDefinition = {
 					id: 'session.unread',
 					target: 'session',
-					order: 350,
-					observe: () => [marks.source, sessions.list, workspaces.list],
+					order: 250,
+					observe: () => [sessions.list, workspaces.list],
 					resolve: (target) => {
 						const sessionId = target.sessionId;
 						const row = listOf().byId[sessionId];
-						if (row === undefined || row.blank === true || row.origin === 'subagent') return [];
-						if (row.running === true || !hasPrompt(row)) return [];
+						if (!listed(row) || row.running === true) return [];
 						if (isArchived(sessionId)) return [];
-						const unread = marks.has(sessionId);
+						if (nativeReadState(sessionId)) return [];
+						const unread = statusesOf()?.get(sessionId)?.completionUnread === true;
 						return [
 							{
 								id: 'toggle',
 								label: t(unread ? 'mark.read' : 'mark.unread'),
 								icon: { key: unread ? 'session.unread.read' : 'session.unread.unread' },
-								run: () => setUnread(sessionId, !unread),
+								run: () => {
+									markUnread(sessionId, !unread).catch(() => {});
+								},
 							},
 						];
 					},
@@ -719,13 +538,30 @@ window.__ModuleLoader__.load({
 						document.head.appendChild(style);
 						const observer = new MutationObserver(schedule);
 						observer.observe(document.body, { childList: true, subtree: true });
-						const disposers = [sessions.list.subscribe(schedule), workspaces.list.subscribe(schedule)];
-						const status = sessionService()?.sessionStatus;
-						if (status?.subscribe !== undefined) disposers.push(status.subscribe(schedule));
+						let statusDispose;
+						/**
+						 * Follow the status table too, and pick it up when it appears: the
+						 * service may be declared after this plugin activates.
+						 */
+						const bindStatus = () => {
+							if (statusDispose !== undefined) return;
+							const status = statusStore();
+							if (status?.subscribe === undefined) return;
+							statusDispose = status.subscribe(schedule);
+						};
+						const disposers = [
+							sessions.list.subscribe(() => {
+								bindStatus();
+								schedule();
+							}),
+							workspaces.list.subscribe(schedule),
+						];
+						bindStatus();
 						schedule();
 						return () => {
 							observer.disconnect();
 							for (const dispose of disposers) dispose();
+							if (statusDispose !== undefined) statusDispose();
 							style.remove();
 							clearDrawn();
 						};
